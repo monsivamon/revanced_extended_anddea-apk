@@ -1,5 +1,4 @@
 ﻿import os
-import shutil
 import subprocess
 import sys
 import time
@@ -386,41 +385,60 @@ def merge_apk(path: str):
     ).check_returncode()
 
 
-# Apply patches and sign using Morphe CLI, outputting the generated artifact directly to target path
+# Reseam only signs with an ECDSA P-256 key, and reads it from a PKCS#12 keystore.
+RESEAM_KEYSTORE = "reseam.p12"
+RESEAM_KEYSTORE_PASSWORD = os.environ.get("RESEAM_KEYSTORE_PASSWORD") or "123456789"
+
+
+# Apply patches and sign using the Reseam CLI, outputting the generated artifact directly to target path
 def patch_apk(
     cli: str,
-    patches: str,
+    bundle: str,
     apk: str,
+    trust: str | None = None,
     includes: list[str] | None = None,
     excludes: list[str] | None = None,
     out: str | None = None,
+    preset: str = "all",
+    keystore: str | None = RESEAM_KEYSTORE,
+    keystore_password: str | None = None,
+    leave_out_failed: bool = True,
 ):
     includes = includes or []
     excludes = excludes or []
 
     command = [
-        "java", "-jar", cli, "patch",
-        "-p", patches,
-        "--continue-on-error",
-        "--keystore", "ks.keystore",
-        "--keystore-entry-password", "123456789",
-        "--keystore-password", "123456789",
-        "--signer", "jhc",
-        "--keystore-entry-alias", "jhc",
+        cli, "patch",
+        "--bundle", bundle,
+        "--preset", preset,
     ]
 
-    if out is not None:
-        command += ["-o", out]
+    if trust:
+        command += ["--trust", trust]
+
+    if keystore:
+        command += [
+            "--keystore", keystore,
+            "--keystore-password", keystore_password or RESEAM_KEYSTORE_PASSWORD,
+        ]
+
+    if leave_out_failed:
+        command += ["--leave-out-failed"]
 
     for i in includes:
-        command += ["-e", i]
+        command += ["--enable", i]
     for e in excludes:
-        command += ["-d", e]
+        command += ["--disable", e]
+
+    if out is not None:
+        command += ["--output", out]
 
     command.append(apk)
 
     print(f"Executing: {' '.join(command)}")
-    result = subprocess.run(command, capture_output=True, text=True)
+    result = subprocess.run(
+        command, capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
 
     if result.stdout:
         print(result.stdout)

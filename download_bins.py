@@ -63,14 +63,20 @@ def download_apkeditor():
     download_release_asset("REAndroid/APKEditor", "APKEditor", "bins", "apkeditor.jar")
 
 
-# Downloads Morphe CLI.
-# Used for patching APKs (executing .mpp files).
-def download_morphe_cli():
-    print("Downloading Morphe CLI...")
-    download_release_asset(
-        "MorpheApp/morphe-desktop",
-        r".*morphe-desktop.*-all\.jar$",
-        "bins",
-        "morphe-cli.jar",
-        include_prereleases=True
-    )
+# Downloads the Reseam CLI.
+# Used for patching APKs with signed .reseam bundle files.
+def download_reseam_cli() -> str:
+    print("Downloading Reseam CLI...")
+    if os.name == "nt":
+        filename = "reseam.exe"
+        regex = r"^reseam-windows-x64\.exe$"
+    else:
+        filename = "reseam"
+        regex = r"^reseam-linux-x64$"
+
+    download_release_asset("Reseam/reseam", regex, "bins", filename)
+
+    path = os.path.join("bins", filename)
+    if os.name != "nt":
+        os.chmod(path, 0o755)
+    return path

@@ -3,15 +3,20 @@ import os
 import re
 import time
 import json
-import urllib.request
 import subprocess
 import argparse
+import requests
 import apkmirror
 from functools import cmp_to_key
 
 from apkmirror import Version, Variant
-from utils import patch_apk, merge_apk 
-from download_bins import download_apkeditor, download_morphe_cli
+from utils import download, patch_apk, merge_apk
+from download_bins import download_apkeditor, download_reseam_cli
+
+# Release index maintained by `reseam release patches` in the upstream repository.
+PATCH_INDEX_URL = (
+    "https://github.com/anddea/revanced-patches/releases/latest/download/patches.json"
+)
 
 # Convert process exit calls by external libraries to an exception so they can be safely caught
 class ProcessExitException(BaseException): pass
@@ -54,8 +59,7 @@ def version_greater(v1: str | None, v2: str | None) -> bool:
     return len(pre1) > len(pre2)
 
 # Retrieve repository release history, sort by version string, and return the latest Stable and Pre-release
-def get_latest_releases(repo: str, require_mpp: bool = False) -> dict:
-    import json
+def get_latest_releases(repo: str) -> dict:
     print(f"  -> Fetching release history for {repo}...")
     cmd = ["gh", "api", f"repos/{repo}/releases?per_page=30"]
     try:
@@ -64,18 +68,14 @@ def get_latest_releases(repo: str, require_mpp: bool = False) -> dict:
     except Exception as e:
         print(f"  -> [WARNING] Failed to fetch releases for {repo}: {e}")
         return {"stable": None, "pre": None}
-        
+
     valid_stable = []
     valid_pre = []
 
     for r in releases:
         tag = r.get("tag_name")
         is_pre = r.get("prerelease", False)
-        
-        if require_mpp:
-            has_mpp = any(a.get("name", "").endswith(".mpp") for a in r.get("assets", []))
-            if not has_mpp: continue
-        
+
         if is_pre:
             valid_pre.append(tag)
         else:
@@ -114,68 +114,124 @@ def publish_github_release(tag_name: str, files: list, message: str, title: str,
             print("  -> Create failed (likely race condition). Falling back to upload...")
             subprocess.run(["gh", "release", "upload", tag_name] + files + ["--clobber"], check=True)
 
-# Parse CLI text output and generate metadata with the exact same structure as previous JSON format
-def extract_patches_metadata(cli_path: str, mpp_path: str) -> list:
-    print(f"  -> Extracting patch list dynamically from {mpp_path} via CLI (Text Parsing Mode)...")
-    
-    # Use new list-patches command (outputs -p: package name, -v: version information)
-    cmd = ["java", "-jar", cli_path, "list-patches", f"--patches={mpp_path}", "-p", "-v"]
-    
+# Build a list of candidate patch-index URLs, newest release first.
+# Reseam attaches patches.json to every release, including pre-releases.
+def patch_index_urls() -> list:
+    urls = []
+
+    cmd = ["gh", "api", "repos/anddea/revanced-patches/releases?per_page=30"]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True, encoding='utf-8', errors='ignore')
-        out = result.stdout
-    except subprocess.CalledProcessError as e:
-        panic(f"Failed to extract patches from CLI. Error: {e.stderr}")
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        releases = json.loads(result.stdout)
+        candidates = []
+
+        for release in releases:
+            asset = next(
+                (a for a in release.get("assets", []) if a.get("name") == "patches.json"),
+                None,
+            )
+            if asset:
+                candidates.append((release.get("tag_name") or "", asset.get("browser_download_url")))
+
+        def cmp_tags(a, b):
+            if a[0] == b[0]: return 0
+            return 1 if version_greater(a[0], b[0]) else -1
+
+        candidates.sort(key=cmp_to_key(cmp_tags), reverse=True)
+        urls.extend(url for _, url in candidates)
     except Exception as e:
-        panic(f"Failed to execute CLI command. Error: {e}")
+        print(f"  -> [WARNING] Could not query GitHub releases: {e}")
 
-    patches = []
-    current_patch = None
-    current_package = None
-    in_versions = False
+    # Fallback for environments without an authenticated `gh` CLI.
+    urls.append(PATCH_INDEX_URL)
+    return list(dict.fromkeys(urls))
 
-    # Parse text line-by-line to reconstruct patch structure
-    for line in out.splitlines():
-        s_line = line.strip()
-        
-        if not s_line:
+
+# Fetch the release index that Reseam publishes alongside every bundle.
+# It contains the bundle signer, download URL, and full patch metadata.
+def fetch_patch_index() -> dict:
+    last_error = None
+
+    for url in patch_index_urls():
+        print(f"  -> Fetching patch index from {url}...")
+        try:
+            response = requests.get(url, timeout=60)
+            response.raise_for_status()
+            index = response.json()
+        except Exception as e:
+            last_error = e
+            print(f"  -> [WARNING] Failed to fetch {url}: {e}")
             continue
 
-        # Start of a new patch block
-        if s_line.startswith('Index:'):
-            current_patch = {"name": "", "compatiblePackages": []}
-            patches.append(current_patch)
-            current_package = None
-            in_versions = False
-            
-        # Extract patch name
-        elif s_line.startswith('Name:') and current_patch is not None:
-            current_patch["name"] = s_line[5:].strip()
-            
-        # Extract target package name
-        elif s_line.startswith('Package name:'):
-            pkg_name = s_line.split('Package name:', 1)[1].strip()
-            current_package = {"name": pkg_name, "versions": []}
-            if current_patch is not None:
-                current_patch["compatiblePackages"].append(current_package)
-            in_versions = False
-            
-        # Flag indicating start of version list
-        elif s_line.startswith('Compatible versions:'):
-            in_versions = True
-            
-        # Extract version number (lines starting with a digit when flag is set)
-        elif in_versions and current_package is not None:
-            if s_line[0].isdigit():
-                current_package["versions"].append(s_line)
-            else:
-                # Non-digit line indicates end of version list
-                in_versions = False
+        if not index.get("bundle") or not index.get("releases"):
+            last_error = "index is missing the bundle or releases data"
+            print(f"  -> [WARNING] {url}: {last_error}")
+            continue
 
-    if not patches:
-        panic("Could not parse any patch data from CLI text output.")
-        
-    return patches
+        return index
+
+    panic(f"Failed to fetch patch index. Error: {last_error}")
+
+
+# Pick the latest Stable and Pre-release entries from the Reseam release index
+def get_latest_index_releases(index: dict) -> dict:
+    valid_stable = []
+    valid_pre = []
+
+    for release in index.get("releases", []):
+        if not release.get("version") or not release.get("download_url"):
+            continue
+        if release.get("prerelease", False):
+            valid_pre.append(release)
+        else:
+            valid_stable.append(release)
+
+    def cmp_releases(a, b):
+        if a.get("version") == b.get("version"): return 0
+        return 1 if version_greater(a.get("version"), b.get("version")) else -1
+
+    if valid_stable:
+        valid_stable.sort(key=cmp_to_key(cmp_releases), reverse=True)
+    if valid_pre:
+        valid_pre.sort(key=cmp_to_key(cmp_releases), reverse=True)
+
+    return {
+        "stable": valid_stable[0] if valid_stable else None,
+        "pre": valid_pre[0] if valid_pre else None,
+    }
+
+
+# Build a GitHub tag from the version recorded in the release index
+def index_release_tag(release: dict | None) -> str | None:
+    if not release:
+        return None
+    version = release.get("version", "")
+    return version if version.startswith("v") else f"v{version}"
+
+
+# Convert Reseam patch metadata into the compatiblePackages structure used by the pipeline
+def normalize_patches(patches: list) -> list:
+    normalized = []
+
+    for patch in patches:
+        compatibility = patch.get("compatibility") or {}
+        compatible_packages = []
+
+        if compatibility.get("kind") == "packages":
+            for entry in compatibility.get("packages", []):
+                compatible_packages.append({
+                    "name": entry.get("package", ""),
+                    "versions": entry.get("versions", []),
+                })
+
+        normalized.append({
+            "id": patch.get("id", ""),
+            "name": patch.get("name", ""),
+            "hidden": bool(patch.get("hidden")),
+            "compatiblePackages": compatible_packages,
+        })
+
+    return normalized
 
 
 # Extract supported APK versions for target app, sorting the 5 most recent in ascending order
@@ -195,33 +251,6 @@ def get_supported_versions(patches_list: list, package_name: str) -> list:
     
     sorted_versions = sorted(list(versions_set), key=parse_ver)
     return sorted_versions[-5:]
-
-
-# Extract all patches compatible with the specified APK version
-def get_patches_for_version(patches_list: list, package_name: str, target_version: str) -> list:
-    patches = []
-    for patch in patches_list:
-        patch_name = patch.get("name")
-        compat = patch.get("compatiblePackages")
-
-        supports_version = False
-        # Universal patches (no target package specified)
-        if not compat: 
-            supports_version = True
-        elif isinstance(compat, dict) and package_name in compat:
-            versions = compat[package_name]
-            if not versions or target_version in versions: supports_version = True
-        elif isinstance(compat, list):
-            for pkg in compat:
-                if isinstance(pkg, dict) and pkg.get("name") == package_name:
-                    versions = pkg.get("versions", [])
-                    if not versions or target_version in versions: supports_version = True
-                    break
-
-        if supports_version:
-            patches.append(patch_name)
-
-    return patches
 
 
 # Scrape APKMirror to retrieve downloadable Variant for specified version
@@ -254,17 +283,21 @@ def get_target_apk_variant(base_url: str, target_version: str, app_id: str) -> t
     return None, None
 
 
-# Apply patches to base APK using Morphe CLI (force apply all patches via includes)
-def build_target_apk(target_name: str, version: str, patches_to_apply: list, input_apk: str):
-    patches = "bins/patches.mpp"
-    cli = "bins/morphe-cli.jar"
-    
+# Apply every patch that Reseam considers compatible with this app version
+def build_target_apk(cli: str, bundle: str, trust: str, target_name: str, version: str, input_apk: str):
     output_apk = f"{target_name}-rvx-v{version}.apk"
-    print(f"  -> Building {output_apk} (Force applying ALL {len(patches_to_apply)} compatible patches)...")
-    
-    # Pass extracted list to includes to force application of all patches
-    patch_apk(cli, patches, input_apk, includes=patches_to_apply, excludes=[], out=output_apk)
-    
+    print(f"  -> Building {output_apk} (Force applying ALL compatible patches via Reseam)...")
+
+    patch_apk(
+        cli,
+        bundle,
+        input_apk,
+        trust=trust,
+        out=output_apk,
+        preset="all",
+        leave_out_failed=True,
+    )
+
     if not os.path.exists(output_apk): panic(f"Failed to build {output_apk}")
     print(f"  -> [SUCCESS] {output_apk} successfully built!")
     return output_apk
@@ -272,7 +305,11 @@ def build_target_apk(target_name: str, version: str, patches_to_apply: list, inp
 
 # Clean up build environment by removing unnecessary temporary files and past APKs
 def clean_workspace():
-    for f in ["youtube_base.apk", "youtube_base.apkm", "youtube_base_merged.apk", "ytmusic_base.apk", "ytmusic_base.apkm", "ytmusic_base_merged.apk", "bins/patches.mpp"]:
+    for f in [
+        "youtube_base.apk", "youtube_base.apkm", "youtube_base_merged.apk",
+        "ytmusic_base.apk", "ytmusic_base.apkm", "ytmusic_base_merged.apk",
+        "bins/patches.reseam", "bins/patches.mpp",
+    ]:
         if os.path.exists(f): os.remove(f)
     for f in os.listdir("."):
         if f.endswith(".apk") and "rvx-v" in f: os.remove(f)
@@ -313,25 +350,27 @@ def download_with_fallback(app_id: str, base_url: str, supported_versions: list)
 
 
 # Pipeline process for fetching patches, downloading APK, applying patches, and creating GitHub release
-def process(tag: str, is_pre: bool, target_app: str):
+def process(tag: str, is_pre: bool, target_app: str, release: dict, bundle_info: dict):
     print(f"\n=======================================================")
     print(f"INITIATING BUILD PIPELINE FOR: {tag} ({target_app.upper()})")
     print(f"=======================================================")
-    
+
     clean_workspace()
 
-    print("\n[STEP 3] Downloading patches & CLI...")
-    subprocess.run(["gh", "release", "download", tag, "-R", "anddea/revanced-patches", "-p", "*.mpp", "-O", "bins/patches.mpp"], check=True)
+    print("\n[STEP 3] Downloading patch bundle & CLI...")
+    bundle_path = "bins/patches.reseam"
+    download(release["download_url"], bundle_path, use_scraper=False)
     download_apkeditor()
-    download_morphe_cli()
+    cli = download_reseam_cli()
 
-    # ---------------------------------------------------------
-    # Restore JSON metadata from text output
-    # ---------------------------------------------------------
-    patches_list = extract_patches_metadata("bins/morphe-cli.jar", "bins/patches.mpp")
+    trust = bundle_info.get("public_key")
+    if not trust:
+        panic("Patch index does not include the bundle signer's public key.")
+
+    patches_list = normalize_patches(release.get("patches", []))
     if not patches_list:
-        panic("Extracted patch list is empty!")
-    print(f"  -> Successfully extracted {len(patches_list)} patches metadata.")
+        panic("Patch list in the release index is empty!")
+    print(f"  -> Successfully loaded {len(patches_list)} patches metadata.")
 
     yt_url = "https://www.apkmirror.com/apk/google-inc/youtube/"
     ytm_url = "https://www.apkmirror.com/apk/google-inc/youtube-music/"
@@ -347,9 +386,7 @@ def process(tag: str, is_pre: bool, target_app: str):
         yt_input, final_yt_ver = download_with_fallback("youtube", yt_url, yt_versions)
         if yt_input and final_yt_ver:
             try:
-                # Retrieve all compatible patches
-                yt_patches = get_patches_for_version(patches_list, "com.google.android.youtube", final_yt_ver)
-                out = build_target_apk("youtube", final_yt_ver, yt_patches, yt_input)
+                out = build_target_apk(cli, bundle_path, trust, "youtube", final_yt_ver, yt_input)
                 outputs.append(out)
                 included_apps_text.append(f"YouTube v{final_yt_ver}")
             except BaseException as e: 
@@ -365,9 +402,7 @@ def process(tag: str, is_pre: bool, target_app: str):
         ytm_input, final_ytm_ver = download_with_fallback("youtube-music", ytm_url, ytm_versions)
         if ytm_input and final_ytm_ver:
             try:
-                # Retrieve all compatible patches
-                ytm_patches = get_patches_for_version(patches_list, "com.google.android.apps.youtube.music", final_ytm_ver)
-                out = build_target_apk("ytmusic", final_ytm_ver, ytm_patches, ytm_input)
+                out = build_target_apk(cli, bundle_path, trust, "ytmusic", final_ytm_ver, ytm_input)
                 outputs.append(out)
                 included_apps_text.append(f"YouTube Music v{final_ytm_ver}")
             except BaseException as e: 
@@ -380,7 +415,11 @@ def process(tag: str, is_pre: bool, target_app: str):
 
     print(f"\n[STEP 8] Publishing release to GitHub...")
     apps_str = "\n".join(included_apps_text)
-    message = f"Changelogs:\n[Anddea Patches {tag}](https://github.com/anddea/revanced-patches/releases/tag/{tag})\n\n### Included Apps:\n{apps_str}"
+    message = (
+        f"Changelogs:\n[Anddea Patches {tag}](https://github.com/anddea/revanced-patches/releases/tag/{tag})"
+        f"\n\n### Included Apps:\n{apps_str}"
+        "\n\n> **Note:** Reseam uses a new ECDSA signing key. If you are updating from an older Morphe-based build, uninstall it first."
+    )
     
     publish_github_release(tag, outputs, message, f"RVX {tag}", is_pre)
     print("  -> [DONE] Release successfully published!")
@@ -392,31 +431,42 @@ def main():
     parser.add_argument("--app", choices=["youtube", "ytmusic", "all"], default="all", help="Which app to build")
     args = parser.parse_args()
 
-    repo_url = "monsivamon/revanced_extended_anddea-apk" 
+    repo_url = "monsivamon/revanced_extended_anddea-apk"
     upstream_repo = "anddea/revanced-patches"
 
     print(f"\n[STEP 1] Fetching release history... (Mode: {args.app.upper()})")
-    upstream = get_latest_releases(upstream_repo, require_mpp=True)
-    my_repo = get_latest_releases(repo_url, require_mpp=False)
-    
+    index = fetch_patch_index()
+    upstream_index = get_latest_index_releases(index)
+    upstream_stable_tag = index_release_tag(upstream_index["stable"])
+    upstream_pre_tag = index_release_tag(upstream_index["pre"])
+    my_repo = get_latest_releases(repo_url)
+
     print(f"\n[VERSION INFO]")
     print(f"  -> Upstream ({upstream_repo}):")
-    print(f"     - Stable: {upstream['stable'] or 'None'}")
-    print(f"     - Pre-release: {upstream['pre'] or 'None'}")
+    print(f"     - Stable: {upstream_stable_tag or 'None'}")
+    print(f"     - Pre-release: {upstream_pre_tag or 'None'}")
     print(f"  -> My Repo ({repo_url}):")
     print(f"     - Stable: {my_repo['stable'] or 'None'}")
     print(f"     - Pre-release: {my_repo['pre'] or 'None'}")
-    
+
     print("\n[STEP 2] Verifying build history for updates...")
     build_targets = []
-    
-    if upstream["stable"] and version_greater(upstream["stable"], my_repo["stable"]):
-        print(f"  -> [NEW UPDATE] Stable: {my_repo['stable']} -> {upstream['stable']}")
-        build_targets.append({"tag": upstream["stable"], "is_pre": False})
-        
-    if upstream["pre"] and version_greater(upstream["pre"], my_repo["pre"]):
-        print(f"  -> [NEW UPDATE] Pre-release: {my_repo['pre']} -> {upstream['pre']}")
-        build_targets.append({"tag": upstream["pre"], "is_pre": True})
+
+    if upstream_stable_tag and version_greater(upstream_stable_tag, my_repo["stable"]):
+        print(f"  -> [NEW UPDATE] Stable: {my_repo['stable']} -> {upstream_stable_tag}")
+        build_targets.append({
+            "tag": upstream_stable_tag,
+            "is_pre": False,
+            "release": upstream_index["stable"],
+        })
+
+    if upstream_pre_tag and version_greater(upstream_pre_tag, my_repo["pre"]):
+        print(f"  -> [NEW UPDATE] Pre-release: {my_repo['pre']} -> {upstream_pre_tag}")
+        build_targets.append({
+            "tag": upstream_pre_tag,
+            "is_pre": True,
+            "release": upstream_index["pre"],
+        })
 
     if not build_targets:
         print("  -> [EXIT] No new updates found. Skipping build.")
@@ -424,7 +474,7 @@ def main():
 
     for target in build_targets:
         try:
-            process(target["tag"], target["is_pre"], args.app)
+            process(target["tag"], target["is_pre"], args.app, target["release"], index["bundle"])
         except ProcessExitException:
             pass
 

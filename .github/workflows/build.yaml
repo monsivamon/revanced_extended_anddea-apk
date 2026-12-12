@@ -1,4 +1,4 @@
-﻿name: Build RVX (Anddea) APKs
+﻿name: Build RVX (Anddea) APKs with Reseam
 
 on:
   schedule:
